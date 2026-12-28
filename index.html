@@ -169,11 +169,159 @@ textarea.inp{min-height:74px;resize:vertical}
    Use Ajustes > Backup para exportar e guardar uma cópia. */
 var LS_KEY = "bigode-garage-v1";
 
+var DEFAULT_SIZE = "hatch-sedan";
 var SIZES = [
-  { id: "moto", label: "Moto" }, { id: "hatch", label: "Hatch" },
-  { id: "sedan", label: "Sedan" }, { id: "suv", label: "SUV / Picape" },
+  { id: "moto", label: "Moto" }, { id: "hatch-sedan", label: "Hatch/Sedan" },
+  { id: "suv", label: "SUV" }, { id: "picape", label: "Picape/Caminhonete" },
   { id: "outro", label: "Outro" }
 ];
+/* Categorias antigas: "hatch" e "sedan" viram Hatch/Sedan; o antigo
+   "suv" (que era SUV/Picape juntos) vira SUV. */
+function normalizeSize(size) {
+  if (size === "hatch" || size === "sedan") return DEFAULT_SIZE;
+  return SIZES.some(function (sz) { return sz.id === size; }) ? size : DEFAULT_SIZE;
+}
+/* Migra dados salvos/backup antigo sem apagar nada: preços de hatch
+   (senão sedan) vão para Hatch/Sedan, o preço antigo de SUV/Picape fica
+   em SUV e entra em Picape/Caminhonete como ponto de partida editável.
+   Roda uma vez (version < 2) para não desfazer preço apagado depois. */
+function migrateVehicleSizes(state) {
+  ["customers", "jobs", "appointments"].forEach(function (k) {
+    (state[k] || []).forEach(function (r) { if (r) r.size = normalizeSize(r.size); });
+  });
+  if (!(Number(state.version) >= 2)) {
+    (state.services || []).forEach(function (s) {
+      if (!s) return;
+      var old = s.prices || {}, prices = {};
+      function put(id, value) {
+        if (value != null && Number(value) > 0) prices[id] = Math.round(Number(value));
+      }
+      put("moto", old.moto);
+      put(DEFAULT_SIZE, old[DEFAULT_SIZE] != null ? old[DEFAULT_SIZE]
+        : (old.hatch != null ? old.hatch : old.sedan));
+      put("suv", old.suv);
+      put("picape", old.picape != null ? old.picape : old.suv);
+      put("outro", old.outro);
+      s.prices = prices;
+    });
+    state.version = 2;
+  }
+  return state;
+}
+function normalizeState(parsed) {
+  var d = defaultState();
+  ["services", "customers", "jobs", "appointments", "transactions", "products", "packageDefs", "customerPackages"]
+    .forEach(function (k) { if (!Array.isArray(parsed[k])) parsed[k] = d[k]; });
+  parsed.settings = Object.assign({}, d.settings,
+    parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {});
+  return sanitizeState(migrateVehicleSizes(parsed));
+}
+/* Backup importado é arquivo de fora: valida tudo antes de usar/renderizar.
+   IDs fora do padrão são refeitos (mantendo as ligações cliente/atendimento),
+   números viram número, textos viram texto, listas de valores são fechadas
+   e o link de cartão só aceita https. Campo desconhecido é descartado. */
+function safeId(v) {
+  return typeof v === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(v) ? v : null;
+}
+function safeHttpsUrl(v) {
+  var url = String(v == null ? "" : v).trim().replace(/\s+/g, "");
+  if (/^http:\/\//i.test(url)) url = "https://" + url.slice(7);
+  else if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url) &&
+      /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+([/?#]\S*)?$/.test(url)) url = "https://" + url;
+  return /^https:\/\/[^\s"'<>]+$/i.test(url) ? url : "";
+}
+function sanitizeState(state) {
+  function str(v) { return v == null ? "" : String(v); }
+  function num(v) { var n = Number(v); return isFinite(n) ? n : 0; }
+  function cents(v) { return Math.max(0, Math.round(num(v))); }
+  function count(v) { return Math.max(0, Math.round(num(v))); }
+  function strList(v) { return Array.isArray(v) ? v.map(str) : []; }
+  function oneOf(v, list, fallback) { return list.indexOf(v) >= 0 ? v : fallback; }
+  function records(list) {
+    return (Array.isArray(list) ? list : []).filter(function (r) {
+      return r && typeof r === "object" && !Array.isArray(r);
+    });
+  }
+  function assignIds(list, mapOut) {
+    var seen = Object.create(null);
+    list.forEach(function (r) {
+      var id = safeId(r.id);
+      if (!id || seen[id]) id = uid();
+      seen[id] = 1;
+      if (mapOut && typeof r.id === "string" && r.id && !mapOut[r.id]) mapOut[r.id] = id;
+      r.id = id;
+    });
+    return list;
+  }
+  function refId(v, map) { return (v && map[v]) || safeId(v) || null; }
+
+  var s = state.settings || {};
+  state.settings = {
+    businessName: str(s.businessName) || "Bigode Garage", whatsapp: str(s.whatsapp),
+    openHours: str(s.openHours), msgReady: str(s.msgReady), msgReturn: str(s.msgReturn),
+    msgConfirm: str(s.msgConfirm),
+    returnDays: Math.min(365, Math.max(1, Math.round(num(s.returnDays)) || 30)),
+    pixKey: str(s.pixKey), pixName: str(s.pixName), pixCity: str(s.pixCity),
+    cardLink: safeHttpsUrl(s.cardLink), cardProvider: str(s.cardProvider)
+  };
+  state.services = assignIds(records(state.services).map(function (r) {
+    var prices = {};
+    SIZES.forEach(function (sz) {
+      var p = r.prices && typeof r.prices === "object" ? cents(r.prices[sz.id]) : 0;
+      if (p > 0) prices[sz.id] = p;
+    });
+    return { id: r.id, name: str(r.name), kind: oneOf(r.kind, ["servico", "adicional"], "servico"),
+      prices: prices, durationMin: Math.min(1440, count(r.durationMin)),
+      active: r.active !== false, sort: num(r.sort) };
+  }));
+  var customerIds = Object.create(null), jobIds = Object.create(null);
+  state.customers = assignIds(records(state.customers).map(function (r) {
+    return { id: r.id, name: str(r.name), phone: str(r.phone), plate: str(r.plate),
+      model: str(r.model), color: str(r.color), size: normalizeSize(r.size),
+      notes: str(r.notes), createdAt: str(r.createdAt) };
+  }), customerIds);
+  state.jobs = assignIds(records(state.jobs).map(function (r) {
+    return { id: r.id, customerId: refId(r.customerId, customerIds), plate: str(r.plate),
+      customerName: str(r.customerName), phone: str(r.phone), model: str(r.model),
+      color: str(r.color), size: normalizeSize(r.size), serviceName: str(r.serviceName),
+      extras: strList(r.extras), totalCents: cents(r.totalCents), paidCents: cents(r.paidCents),
+      paymentLabel: str(r.paymentLabel),
+      status: oneOf(r.status, ["aguardando", "lavando", "finalizando", "pronto", "entregue", "cancelado"], "aguardando"),
+      promised: str(r.promised), notes: str(r.notes), checklist: strList(r.checklist),
+      createdAt: str(r.createdAt), deliveredAt: r.deliveredAt ? str(r.deliveredAt) : null };
+  }), jobIds);
+  state.appointments = assignIds(records(state.appointments).map(function (r) {
+    return { id: r.id, date: str(r.date), time: str(r.time), plate: str(r.plate),
+      customerName: str(r.customerName), phone: str(r.phone), model: str(r.model),
+      color: str(r.color), size: normalizeSize(r.size), serviceName: str(r.serviceName),
+      totalCents: cents(r.totalCents), notes: str(r.notes),
+      status: oneOf(r.status, ["agendado", "confirmado", "faltou", "cancelado", "convertido"], "agendado"),
+      createdAt: str(r.createdAt) };
+  }));
+  state.transactions = assignIds(records(state.transactions).map(function (r) {
+    return { id: r.id, kind: oneOf(r.kind, ["entrada", "saida"], "entrada"),
+      category: str(r.category), description: str(r.description),
+      amountCents: cents(r.amountCents),
+      method: oneOf(r.method, ["pix", "dinheiro", "cartao", "fiado", "convenio", "pacote"], "pix"),
+      date: str(r.date), jobId: refId(r.jobId, jobIds), createdAt: str(r.createdAt) };
+  }));
+  state.products = assignIds(records(state.products).map(function (r) {
+    return { id: r.id, name: str(r.name), qty: Math.max(0, num(r.qty)),
+      unit: str(r.unit) || "un", minQty: Math.max(0, num(r.minQty)),
+      costCents: cents(r.costCents) };
+  }));
+  state.packageDefs = assignIds(records(state.packageDefs).map(function (r) {
+    return { id: r.id, name: str(r.name), washes: count(r.washes),
+      priceCents: cents(r.priceCents), validityDays: count(r.validityDays) };
+  }));
+  state.customerPackages = assignIds(records(state.customerPackages).map(function (r) {
+    return { id: r.id, customerId: refId(r.customerId, customerIds),
+      customerName: str(r.customerName), phone: str(r.phone), plate: str(r.plate),
+      packageName: str(r.packageName), total: count(r.total), remaining: count(r.remaining),
+      expiresAt: str(r.expiresAt), priceCents: cents(r.priceCents), createdAt: str(r.createdAt) };
+  }));
+  return state;
+}
 var STATUSES = [
   { id: "aguardando", label: "Aguardando", short: "Na fila", next: "lavando", nextLabel: "Começar a lavar", color: "#fbbf24" },
   { id: "lavando", label: "Lavando", short: "Lavando", next: "finalizando", nextLabel: "Secar / finalizar", color: "#38bdf8" },
@@ -198,7 +346,7 @@ var SUGGESTIONS = [
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function defaultState() {
   return {
-    version: 1,
+    version: 2,
     settings: {
       businessName: "Bigode Garage", whatsapp: "", openHours: "",
       msgReady: "Olá, {nome}! Seu carro já está pronto aqui no Bigode Garage. Pode vir buscar. Obrigado!",
@@ -220,11 +368,7 @@ function loadState() {
     if (!raw) return defaultState();
     var parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || !parsed.settings) return defaultState();
-    var d = defaultState();
-    ["services", "customers", "jobs", "appointments", "transactions", "products", "packageDefs", "customerPackages"]
-      .forEach(function (k) { if (!Array.isArray(parsed[k])) parsed[k] = d[k]; });
-    parsed.settings = Object.assign(d.settings, parsed.settings);
-    return parsed;
+    return normalizeState(parsed);
   } catch (e) { return defaultState(); }
 }
 function save() {
@@ -264,7 +408,11 @@ function fmtDateTime(iso) {
   return new Date(iso).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 function isTodayIso(iso) { return iso && ymd(new Date(iso)) === todayStr(); }
-function sizeLabel(id) { var s = SIZES.filter(function (x) { return x.id === id; })[0]; return s ? s.label : id; }
+function sizeLabel(id) {
+  if (!id) return "";
+  var s = SIZES.filter(function (x) { return x.id === normalizeSize(id); })[0];
+  return s ? s.label : id;
+}
 function statusOf(id) { return STATUSES.filter(function (x) { return x.id === id; })[0]; }
 function methodLabel(id) { var m = METHODS.filter(function (x) { return x.id === id; })[0]; return m ? m.label : id; }
 function waLink(phone, msg) {
@@ -278,7 +426,8 @@ function fillMsg(tpl, vars) {
 }
 function priceOf(service, size) {
   if (!service || !service.prices) return 0;
-  return service.prices[size] != null ? service.prices[size] : (service.prices.hatch || 0);
+  var id = normalizeSize(size);
+  return service.prices[id] != null ? service.prices[id] : (service.prices[DEFAULT_SIZE] || 0);
 }
 function findById(list, id) { return list.filter(function (x) { return x.id === id; })[0]; }
 function normPlate(p) { return String(p || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, ""); }
@@ -301,11 +450,12 @@ function upsertCustomer(data) {
   if (found) {
     found.name = data.name || found.name; found.phone = data.phone || found.phone;
     found.plate = plate || found.plate; found.model = data.model || found.model;
-    found.color = data.color || found.color; found.size = data.size || found.size;
+    found.color = data.color || found.color;
+    found.size = normalizeSize(data.size || found.size);
     return found;
   }
   var c = { id: uid(), name: data.name || "", phone: data.phone || "", plate: plate,
-    model: data.model || "", color: data.color || "", size: data.size || "hatch",
+    model: data.model || "", color: data.color || "", size: normalizeSize(data.size),
     notes: "", createdAt: new Date().toISOString() };
   S.customers.push(c); return c;
 }
@@ -668,10 +818,10 @@ function jobCard(job) {
     (balance > 0 && job.paidCents > 0 ? '<small class="amber">falta ' + money(balance) + "</small>" : "") +
     "</div></div>" +
     '<div class="actions">' +
-    (st && st.next ? '<button type="button" class="btn main-btn" data-action="advance" data-id="' + job.id + '">' + esc(st.nextLabel) + "</button>" : "") +
-    (job.status !== "pronto" && balance > 0 ? '<button type="button" class="btn ghost" style="width:auto" data-action="pay" data-id="' + job.id + '">Receber</button>' : "") +
+    (st && st.next ? '<button type="button" class="btn main-btn" data-action="advance" data-id="' + esc(job.id) + '">' + esc(st.nextLabel) + "</button>" : "") +
+    (job.status !== "pronto" && balance > 0 ? '<button type="button" class="btn ghost" style="width:auto" data-action="pay" data-id="' + esc(job.id) + '">Receber</button>' : "") +
     wa +
-    '<button type="button" class="iconbtn" data-action="editJob" data-id="' + job.id + '" aria-label="Editar atendimento">✏️</button>' +
+    '<button type="button" class="iconbtn" data-action="editJob" data-id="' + esc(job.id) + '" aria-label="Editar atendimento">✏️</button>' +
     "</div></article>";
 }
 function viewHoje() {
@@ -680,7 +830,7 @@ function viewHoje() {
     .sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : 1; });
   var delivered = S.jobs.filter(function (j) { return j.status === "entregue" && isTodayIso(j.deliveredAt); });
   var noPrices = S.services.filter(function (s) { return s.active; })
-    .every(function (s) { return priceOf(s, "hatch") === 0; });
+    .every(function (s) { return priceOf(s, DEFAULT_SIZE) === 0; });
   var upcoming = S.appointments.filter(function (a) {
     return a.date === today && ["agendado", "confirmado"].indexOf(a.status) >= 0;
   }).sort(function (a, b) { return a.time < b.time ? -1 : 1; });
@@ -741,7 +891,7 @@ function viewAgenda() {
      [addDaysStr(todayStr(), 3), fmtDate(addDaysStr(todayStr(), 3))]].map(function (p) {
       return '<button type="button" class="pill' + (day === p[0] ? " on" : "") + '" data-action="agendaDay" data-day="' + p[0] + '">' + esc(p[1]) + "</button>";
     }).join("") +
-    '<input type="date" class="inp" style="width:auto;padding:9px 12px" id="agendaDatePick" value="' + day + '" aria-label="Escolher dia"></div>';
+    '<input type="date" class="inp" style="width:auto;padding:9px 12px" id="agendaDatePick" value="' + esc(day) + '" aria-label="Escolher dia"></div>';
   html += '<h2 class="sec cond">' + esc(fmtDate(day)) + (day === todayStr() ? " · hoje" : "") + "</h2>";
   if (!list.length) html += '<div class="empty"><b>Nenhum agendamento neste dia</b>Toque em “Agendar carro” para marcar um horário.</div>';
   html += list.map(function (a) {
@@ -756,9 +906,9 @@ function viewAgenda() {
       '<div class="meta">' + (a.status === "convertido" ? "✓ Já entrou na fila" : a.status === "faltou" ? "Não veio" :
         a.status === "confirmado" ? "Confirmado" : "Agendado") + (a.notes ? " · 📝 " + esc(a.notes) : "") + "</div></div>" +
       (a.totalCents ? '<div class="price"><b>' + money(a.totalCents) + "</b></div>" : "") + "</div>" +
-      (done ? "" : '<div class="actions"><button type="button" class="btn main-btn" data-action="apptToQueue" data-id="' + a.id + '">Chegou → fila</button>' +
+      (done ? "" : '<div class="actions"><button type="button" class="btn main-btn" data-action="apptToQueue" data-id="' + esc(a.id) + '">Chegou → fila</button>' +
         (a.phone ? '<a class="iconbtn" href="' + esc(waLink(a.phone, confirmMsg)) + '" target="_blank" rel="noopener" aria-label="Confirmar no WhatsApp">💬</a>' : "") +
-        '<button type="button" class="iconbtn" data-action="editAppt" data-id="' + a.id + '" aria-label="Editar agendamento">✏️</button></div>') +
+        '<button type="button" class="iconbtn" data-action="editAppt" data-id="' + esc(a.id) + '" aria-label="Editar agendamento">✏️</button></div>') +
       "</article>";
   }).join("");
   if (next7.length && day === todayStr()) {
@@ -813,7 +963,7 @@ function viewClientes() {
   }
   html += list.map(function (c) {
     var st = customerStats(c), fiado = customerFiado(c);
-    return '<button type="button" class="listrow" data-action="customerDetail" data-id="' + c.id + '">' +
+    return '<button type="button" class="listrow" data-action="customerDetail" data-id="' + esc(c.id) + '">' +
       '<span class="grow"><span class="t">' + esc(c.name || "Sem nome") + " · " + esc(fmtPlate(c.plate) || "sem placa") + "</span>" +
       '<span class="s" style="display:block">' + esc([c.model, c.color, sizeLabel(c.size)].filter(Boolean).join(" · ")) +
       (st.visits ? " · " + st.visits + (st.visits === 1 ? " visita" : " visitas") + " · " + money(st.spent) : " · ainda não lavou") +
@@ -868,8 +1018,8 @@ function viewCaixa() {
   }).join("") + "</div>";
   if (c.preset === "personalizado") {
     html += '<div class="card"><div class="grid2">' +
-      '<label class="f" style="margin:0"><span>De</span><input type="date" class="inp" id="caixaFrom" value="' + c.from + '"></label>' +
-      '<label class="f" style="margin:0"><span>Até</span><input type="date" class="inp" id="caixaTo" value="' + c.to + '"></label></div>' +
+      '<label class="f" style="margin:0"><span>De</span><input type="date" class="inp" id="caixaFrom" value="' + esc(c.from) + '"></label>' +
+      '<label class="f" style="margin:0"><span>Até</span><input type="date" class="inp" id="caixaTo" value="' + esc(c.to) + '"></label></div>' +
       '<button type="button" class="btn mt" data-action="caixaApply">Aplicar período</button>' +
       '<p class="dim small" style="margin:10px 0 0">Ex.: De 01/05 até 06/06 — pode cruzar meses, o dia final entra inteiro.</p></div>';
   }
@@ -892,7 +1042,7 @@ function viewCaixa() {
       return '<div class="listrow"><span class="grow"><span class="t">' + esc(fmtPlate(j.plate) || "SEM PLACA") + "</span>" +
         '<span class="s" style="display:block">' + esc(j.customerName || "Cliente") + " · " + esc(j.serviceName) +
         " · " + esc(statusOf(j.status) ? statusOf(j.status).label : "") + "</span></span><b>" + money(jobBalance(j)) + "</b>" +
-        '<button type="button" class="btn ghost" style="width:auto" data-action="pay" data-id="' + j.id + '">Receber</button></div>';
+        '<button type="button" class="btn ghost" style="width:auto" data-action="pay" data-id="' + esc(j.id) + '">Receber</button></div>';
     }).join("");
   }
   html += '<div class="btnrow mt"><button type="button" class="btn green" data-action="newTx" data-kind="entrada">＋ Entrada</button>' +
@@ -908,7 +1058,7 @@ function viewCaixa() {
       '<span class="s dim small" style="display:block">' + fmtDateFull(t.date) + " · " + esc(t.category || "") +
       " · " + esc(methodLabel(t.method)) + "</span></span>" +
       '<b style="color:' + color + '">' + sign + " " + money(t.amountCents) + "</b>" +
-      '<button type="button" class="iconbtn" data-action="deleteTx" data-id="' + t.id + '" aria-label="Excluir lançamento">🗑</button></div>';
+      '<button type="button" class="iconbtn" data-action="deleteTx" data-id="' + esc(t.id) + '" aria-label="Excluir lançamento">🗑</button></div>';
   }).join("") + "</div>";
   return html;
 }
@@ -933,10 +1083,10 @@ function serviceRow(s) {
     var p = s.prices[sz.id];
     return sz.label + " " + (p ? money(p) : "a definir");
   }).join(" · ");
-  return '<button type="button" class="listrow" data-action="editService" data-id="' + s.id + '"' +
+  return '<button type="button" class="listrow" data-action="editService" data-id="' + esc(s.id) + '"' +
     (s.active ? "" : ' style="opacity:.5"') + '><span class="grow"><span class="t">' + esc(s.name) +
     (s.active ? "" : ' <span class="dim small">(desativado)</span>') + "</span>" +
-    '<span class="s" style="display:block">' + esc(prices) + " · ~" + s.durationMin + ' min</span></span><span class="dim">›</span></button>';
+    '<span class="s" style="display:block">' + esc(prices) + " · ~" + esc(s.durationMin) + ' min</span></span><span class="dim">›</span></button>';
 }
 function viewServicos() {
   var servicos = S.services.filter(function (s) { return s.kind === "servico"; }).sort(function (a, b) { return a.sort - b.sort; });
@@ -955,10 +1105,10 @@ function viewEstoque() {
   html += S.products.map(function (p) {
     var isLow = p.qty <= p.minQty;
     return '<div class="listrow"><span class="grow"><span class="t">' + esc(p.name) + (isLow ? ' <span class="warn">⚠️ acabando</span>' : "") + "</span>" +
-      '<span class="s" style="display:block">' + p.qty + " " + esc(p.unit) + " · mínimo " + p.minQty + " " + esc(p.unit) +
+      '<span class="s" style="display:block">' + esc(p.qty) + " " + esc(p.unit) + " · mínimo " + esc(p.minQty) + " " + esc(p.unit) +
       (p.costCents ? " · custo " + money(p.costCents) : "") + "</span></span>" +
-      '<button type="button" class="iconbtn" data-action="adjustProduct" data-id="' + p.id + '" aria-label="Entrada ou saída">⇅</button>' +
-      '<button type="button" class="iconbtn" data-action="editProduct" data-id="' + p.id + '" aria-label="Editar produto">✏️</button></div>';
+      '<button type="button" class="iconbtn" data-action="adjustProduct" data-id="' + esc(p.id) + '" aria-label="Entrada ou saída">⇅</button>' +
+      '<button type="button" class="iconbtn" data-action="editProduct" data-id="' + esc(p.id) + '" aria-label="Editar produto">✏️</button></div>';
   }).join("");
   return html;
 }
@@ -968,9 +1118,9 @@ function viewPacotes() {
   html += '<h3 class="sec dim">Tipos de pacote</h3>';
   if (!S.packageDefs.length) html += '<div class="empty"><b>Nenhum pacote criado</b>Ex.: “4 lavagens por R$ 120, vale 60 dias”. O cliente paga adiantado e usa aos poucos.</div>';
   html += S.packageDefs.map(function (d) {
-    return '<button type="button" class="listrow" data-action="editPkgDef" data-id="' + d.id + '"><span class="grow">' +
-      '<span class="t">' + esc(d.name) + '</span><span class="s" style="display:block">' + d.washes +
-      " lavagens · " + money(d.priceCents) + " · vale " + d.validityDays + ' dias</span></span><span class="dim">›</span></button>';
+    return '<button type="button" class="listrow" data-action="editPkgDef" data-id="' + esc(d.id) + '"><span class="grow">' +
+      '<span class="t">' + esc(d.name) + '</span><span class="s" style="display:block">' + esc(d.washes) +
+      " lavagens · " + money(d.priceCents) + " · vale " + esc(d.validityDays) + ' dias</span></span><span class="dim">›</span></button>';
   }).join("");
   var active = S.customerPackages.filter(function (p) { return p.remaining > 0; });
   html += '<h3 class="sec dim">Pacotes dos clientes · ' + active.length + "</h3>";
@@ -978,7 +1128,7 @@ function viewPacotes() {
   html += active.map(function (p) {
     var expired = p.expiresAt && p.expiresAt < todayStr();
     return '<div class="listrow"><span class="grow"><span class="t">' + esc(p.customerName || fmtPlate(p.plate)) + " · " + esc(p.packageName) + "</span>" +
-      '<span class="s" style="display:block">Restam <b>' + p.remaining + " de " + p.total + "</b> lavagens" +
+      '<span class="s" style="display:block">Restam <b>' + esc(p.remaining) + " de " + esc(p.total) + "</b> lavagens" +
       (p.expiresAt ? " · vence " + fmtDateFull(p.expiresAt) + (expired ? ' <span class="red">(vencido)</span>' : "") : "") +
       "</span></span></div>";
   }).join("");
@@ -1089,8 +1239,9 @@ function fieldHtml(label, id, value, opts) {
     (opts.autofocus ? " autofocus" : "") + "></label>";
 }
 function sizePills(selected, prefix) {
+  var current = normalizeSize(selected);
   return '<div class="pills" id="' + prefix + 'Sizes">' + SIZES.map(function (sz) {
-    return '<button type="button" class="pill' + (selected === sz.id ? " on" : "") + '" data-size="' + sz.id + '">' + sz.label + "</button>";
+    return '<button type="button" class="pill' + (current === sz.id ? " on" : "") + '" data-size="' + sz.id + '">' + sz.label + "</button>";
   }).join("") + "</div>";
 }
 function wireSizePills(prefix, onChange) {
@@ -1103,7 +1254,7 @@ function wireSizePills(prefix, onChange) {
 }
 function selectedSize(prefix) {
   var on = document.querySelector("#" + prefix + "Sizes .pill.on");
-  return on ? on.getAttribute("data-size") : "hatch";
+  return on ? normalizeSize(on.getAttribute("data-size")) : DEFAULT_SIZE;
 }
 
 /* ----- novo atendimento ----- */
@@ -1112,7 +1263,7 @@ function openJobForm(prefill) {
   prefill = prefill || {};
   var firstService = S.services.filter(function (s) { return s.kind === "servico" && s.active; })[0];
   jobForm = {
-    size: prefill.size || "hatch",
+    size: normalizeSize(prefill.size),
     serviceId: firstService ? firstService.id : "",
     extras: {}, totalTouched: false
   };
@@ -1130,13 +1281,13 @@ function openJobForm(prefill) {
     '<label class="f"><span>Porte do veículo</span></label>' + sizePills(jobForm.size, "jf") +
     '<label class="f mt"><span>Serviço</span></label><div class="svcgrid" id="jfServices">' +
     servicos.map(function (s) {
-      return '<button type="button" class="svc' + (s.id === jobForm.serviceId ? " on" : "") + '" data-svc="' + s.id + '">' +
-        "<b>" + esc(s.name) + '</b><span data-price-for="' + s.id + '"></span></button>';
+      return '<button type="button" class="svc' + (s.id === jobForm.serviceId ? " on" : "") + '" data-svc="' + esc(s.id) + '">' +
+        "<b>" + esc(s.name) + '</b><span data-price-for="' + esc(s.id) + '"></span></button>';
     }).join("") + "</div>" +
     (adicionais.length ? '<label class="f mt"><span>Adicionais</span></label><div class="svcgrid" id="jfExtras">' +
       adicionais.map(function (s) {
-        return '<button type="button" class="svc" data-extra="' + s.id + '"><b>＋ ' + esc(s.name) +
-          '</b><span data-price-for="' + s.id + '"></span></button>';
+        return '<button type="button" class="svc" data-extra="' + esc(s.id) + '"><b>＋ ' + esc(s.name) +
+          '</b><span data-price-for="' + esc(s.id) + '"></span></button>';
       }).join("") + "</div>" : "") +
     '<div class="grid2 mt">' +
     fieldHtml("Valor total (R$)", "jfTotal", "", { ph: "0,00", inputmode: "decimal" }) +
@@ -1188,10 +1339,10 @@ function openJobForm(prefill) {
       if (!val("jfPhone")) document.getElementById("jfPhone").value = c.phone || "";
       if (!val("jfModel")) document.getElementById("jfModel").value = c.model || "";
       if (!val("jfColor")) document.getElementById("jfColor").value = c.color || "";
-      if (c.size && c.size !== jobForm.size) {
-        jobForm.size = c.size;
+      if (c.size && normalizeSize(c.size) !== jobForm.size) {
+        jobForm.size = normalizeSize(c.size);
         document.querySelectorAll("#jfSizes .pill").forEach(function (p) {
-          p.classList.toggle("on", p.getAttribute("data-size") === c.size);
+          p.classList.toggle("on", p.getAttribute("data-size") === jobForm.size);
         });
         refreshPrices();
       }
@@ -1235,9 +1386,9 @@ function openEditJob(job) {
     '<div class="grid2">' + fieldHtml("Valor total (R$)", "ejTotal", centsInput(job.totalCents), { inputmode: "decimal" }) +
     fieldHtml("Previsão de entrega", "ejPromised", job.promised, { ph: "Ex.: 16h30" }) + "</div>" +
     fieldHtml("Observações", "ejNotes", job.notes) +
-    '<button type="button" class="btn" data-action="saveEditJob" data-id="' + job.id + '">Salvar</button>' +
-    (job.status !== "aguardando" ? '<button type="button" class="btn ghost mt" data-action="jobBack" data-id="' + job.id + '">↩ Voltar uma etapa</button>' : "") +
-    '<button type="button" class="btn danger mt" data-action="deleteJob" data-id="' + job.id + '">Excluir atendimento</button>';
+    '<button type="button" class="btn" data-action="saveEditJob" data-id="' + esc(job.id) + '">Salvar</button>' +
+    (job.status !== "aguardando" ? '<button type="button" class="btn ghost mt" data-action="jobBack" data-id="' + esc(job.id) + '">↩ Voltar uma etapa</button>' : "") +
+    '<button type="button" class="btn danger mt" data-action="deleteJob" data-id="' + esc(job.id) + '">Excluir atendimento</button>';
   openSheet("Editar atendimento", html);
 }
 
@@ -1268,7 +1419,7 @@ function openPay(job) {
     '<button type="button" class="svc" data-action="payNow" data-method="pix"><b>▦ Pix na maquininha/banco</b><span>já caiu na conta</span></button>' +
     '<button type="button" class="svc" data-action="payNow" data-method="cartao"><b>💳 Cartão presencial</b><span>passou na maquininha</span></button>' +
     '<button type="button" class="svc" data-action="payNow" data-method="fiado"><b>🤝 Fiado</b><span>entrega e cobra depois</span></button>' +
-    (pkg ? '<button type="button" class="svc" data-action="payPackage" data-pkg="' + pkg.id + '"><b>🎟️ Usar pacote</b><span>restam ' + pkg.remaining + " lavagens</span></button>" : "") +
+    (pkg ? '<button type="button" class="svc" data-action="payPackage" data-pkg="' + esc(pkg.id) + '"><b>🎟️ Usar pacote</b><span>restam ' + esc(pkg.remaining) + " lavagens</span></button>" : "") +
     '<button type="button" class="svc" data-action="payNow" data-method="convenio"><b>🏢 Convênio</b><span>empresa paga depois</span></button>' +
     "</div>" +
     '<p class="dim small mt">Gerar Pix ou link <b>não</b> marca como pago. Confira se caiu e toque em “Já recebi”.</p>';
@@ -1329,14 +1480,14 @@ function genPix() {
 function genCard() {
   var job = findById(S.jobs, payState.jobId); if (!job) return;
   var s = S.settings, amount = payAmountCents();
-  if (!s.cardLink) {
+  if (!safeHttpsUrl(s.cardLink)) {
     document.getElementById("payCharge").innerHTML =
       '<div class="banner"><b>Falta o link de cartão</b><p class="dim small" style="margin:6px 0 12px">Cole em Ajustes → Pagamentos o link de pagamento da sua conta/maquininha (Mercado Pago, PagBank, Stone, InfinitePay…).</p>' +
       '<button type="button" class="btn" data-action="gotoPayments">Cadastrar link agora</button></div>';
     return;
   }
   if (amount <= 0) { toast("Informe o valor a cobrar."); return; }
-  var url = buildCardLink(s.cardLink, amount);
+  var url = safeHttpsUrl(buildCardLink(s.cardLink, amount));
   payState.cardUrl = url;
   var msg = "Olá, " + (firstName(job.customerName) || "tudo bem") + "! Aqui é do Bigode Garage. " +
     "Sua lavagem (" + (fmtPlate(job.plate) || "seu carro") + " · " + job.serviceName + ") ficou " + money(amount) +
@@ -1359,7 +1510,7 @@ var apptForm = null;
 function openApptForm(appt) {
   appt = appt || {};
   var servicos = S.services.filter(function (s) { return s.kind === "servico" && s.active; });
-  apptForm = { id: appt.id || null, size: appt.size || "hatch" };
+  apptForm = { id: appt.id || null, size: normalizeSize(appt.size) };
   var html =
     '<div class="grid2">' +
     fieldHtml("Data", "afDate", appt.date || ui.agendaDay, { type: "date" }) +
@@ -1377,8 +1528,8 @@ function openApptForm(appt) {
     fieldHtml("Observações", "afNotes", appt.notes || "") +
     '<p class="warn small" id="afConflict"></p>' +
     '<button type="button" class="btn big" data-action="submitAppt">' + (appt.id ? "Salvar agendamento" : "Agendar") + "</button>" +
-    (appt.id ? '<div class="btnrow mt"><button type="button" class="btn ghost" data-action="apptStatus" data-status="faltou" data-id="' + appt.id + '">Não veio</button>' +
-      '<button type="button" class="btn danger" data-action="apptStatus" data-status="cancelado" data-id="' + appt.id + '">Cancelar</button></div>' : "");
+    (appt.id ? '<div class="btnrow mt"><button type="button" class="btn ghost" data-action="apptStatus" data-status="faltou" data-id="' + esc(appt.id) + '">Não veio</button>' +
+      '<button type="button" class="btn danger" data-action="apptStatus" data-status="cancelado" data-id="' + esc(appt.id) + '">Cancelar</button></div>' : "");
   openSheet(appt.id ? "Editar agendamento" : "Agendar carro", html);
   wireSizePills("af", function (size) { apptForm.size = size; });
   function checkConflict() {
@@ -1429,7 +1580,7 @@ function submitAppt() {
 var customerForm = null;
 function openCustomerForm(c) {
   c = c || {};
-  customerForm = { id: c.id || null, size: c.size || "hatch" };
+  customerForm = { id: c.id || null, size: normalizeSize(c.size) };
   var html =
     fieldHtml("Nome", "cfName", c.name || "") +
     '<div class="grid2">' + fieldHtml("WhatsApp", "cfPhone", c.phone || "", { type: "tel" }) +
@@ -1439,7 +1590,7 @@ function openCustomerForm(c) {
     '<label class="f"><span>Porte</span></label>' + sizePills(customerForm.size, "cf") +
     fieldHtml("Observações", "cfNotes", c.notes || "") +
     '<button type="button" class="btn big mt" data-action="submitCustomer">Salvar cliente</button>' +
-    (c.id ? '<button type="button" class="btn danger mt" data-action="deleteCustomer" data-id="' + c.id + '">Excluir cliente</button>' : "");
+    (c.id ? '<button type="button" class="btn danger mt" data-action="deleteCustomer" data-id="' + esc(c.id) + '">Excluir cliente</button>' : "");
   openSheet(c.id ? "Editar cliente" : "Novo cliente", html);
   wireSizePills("cf", function (size) { customerForm.size = size; });
 }
@@ -1457,10 +1608,10 @@ function openCustomerDetail(c) {
     '<div class="kv"><span class="dim">Última lavagem</span><b>' + (st.last ? fmtDate(ymd(new Date(st.last))) : "—") + "</b></div>" +
     (fiado > 0 ? '<div class="kv"><span class="dim">Fiado em aberto</span><b class="amber">' + money(fiado) + "</b></div>" : "") +
     "</div>" +
-    '<div class="btnrow"><button type="button" class="btn" data-action="customerNewJob" data-id="' + c.id + '">🚗 Nova lavagem</button>' +
+    '<div class="btnrow"><button type="button" class="btn" data-action="customerNewJob" data-id="' + esc(c.id) + '">🚗 Nova lavagem</button>' +
     (c.phone ? '<a class="btn ghost" href="' + esc(waLink(c.phone, fillMsg(S.settings.msgReturn, { nome: firstName(c.name) || "tudo bem" }))) + '" target="_blank" rel="noopener">💬 WhatsApp</a>'
-      : '<button type="button" class="btn ghost" data-action="editCustomer" data-id="' + c.id + '">✏️ Editar</button>') + "</div>" +
-    (c.phone ? '<button type="button" class="btn ghost mt" data-action="editCustomer" data-id="' + c.id + '">✏️ Editar cliente</button>' : "") +
+      : '<button type="button" class="btn ghost" data-action="editCustomer" data-id="' + esc(c.id) + '">✏️ Editar</button>') + "</div>" +
+    (c.phone ? '<button type="button" class="btn ghost mt" data-action="editCustomer" data-id="' + esc(c.id) + '">✏️ Editar cliente</button>' : "") +
     '<h3 class="sec dim">Histórico</h3>' +
     (jobs.length ? jobs.map(function (j) {
       return '<div class="listrow"><span class="grow"><span class="t">' + esc(j.serviceName) + "</span>" +
@@ -1488,7 +1639,7 @@ function openServiceForm(s) {
     fieldHtml("Tempo estimado (minutos)", "sfDuration", s.durationMin, { type: "number" }) +
     '<label class="check"><input type="checkbox" id="sfActive"' + (s.active ? " checked" : "") + "> Ativo (aparece na entrada)</label>" +
     '<button type="button" class="btn big mt" data-action="submitService">Salvar</button>' +
-    (s.id ? '<button type="button" class="btn danger mt" data-action="deleteService" data-id="' + s.id + '">Excluir</button>' : "");
+    (s.id ? '<button type="button" class="btn danger mt" data-action="deleteService" data-id="' + esc(s.id) + '">Excluir</button>' : "");
   openSheet(s.id ? "Editar serviço" : "Novo serviço", html);
   document.getElementById("sfKind").addEventListener("click", function (e) {
     var btn = e.target.closest("[data-kind]"); if (!btn) return;
@@ -1504,17 +1655,17 @@ function openProductForm(p) {
     fieldHtml("Unidade", "pfUnit", p.unit, { ph: "un, L, kg…" }) + "</div>" +
     '<div class="grid2">' + fieldHtml("Avisar quando chegar em", "pfMin", p.minQty, { type: "number", inputmode: "decimal" }) +
     fieldHtml("Custo (R$)", "pfCost", centsInput(p.costCents), { inputmode: "decimal" }) + "</div>" +
-    '<button type="button" class="btn big" data-action="submitProduct" data-id="' + (p.id || "") + '">Salvar produto</button>' +
-    (p.id ? '<button type="button" class="btn danger mt" data-action="deleteProduct" data-id="' + p.id + '">Excluir produto</button>' : "");
+    '<button type="button" class="btn big" data-action="submitProduct" data-id="' + esc(p.id || "") + '">Salvar produto</button>' +
+    (p.id ? '<button type="button" class="btn danger mt" data-action="deleteProduct" data-id="' + esc(p.id) + '">Excluir produto</button>' : "");
   openSheet(p.id ? "Editar produto" : "Novo produto", html);
 }
 function openAdjustForm(p) {
   var html =
-    '<p class="dim">Estoque atual: <b style="color:var(--text)">' + p.qty + " " + esc(p.unit) + "</b></p>" +
+    '<p class="dim">Estoque atual: <b style="color:var(--text)">' + esc(p.qty) + " " + esc(p.unit) + "</b></p>" +
     fieldHtml("Quantidade", "adjQty", "", { type: "number", inputmode: "decimal", ph: "Ex.: 2" }) +
     '<label class="check"><input type="checkbox" id="adjExpense" checked> Compra: lançar como despesa no caixa (pelo custo cadastrado)</label>' +
-    '<div class="btnrow mt"><button type="button" class="btn green" data-action="submitAdjust" data-dir="in" data-id="' + p.id + '">＋ Entrada</button>' +
-    '<button type="button" class="btn ghost" data-action="submitAdjust" data-dir="out" data-id="' + p.id + '">− Saída / uso</button></div>';
+    '<div class="btnrow mt"><button type="button" class="btn green" data-action="submitAdjust" data-dir="in" data-id="' + esc(p.id) + '">＋ Entrada</button>' +
+    '<button type="button" class="btn ghost" data-action="submitAdjust" data-dir="out" data-id="' + esc(p.id) + '">− Saída / uso</button></div>';
   openSheet(p.name, html);
 }
 function openPkgDefForm(d) {
@@ -1524,8 +1675,8 @@ function openPkgDefForm(d) {
     '<div class="grid2">' + fieldHtml("Lavagens incluídas", "pkWashes", d.washes, { type: "number" }) +
     fieldHtml("Preço (R$)", "pkPrice", centsInput(d.priceCents), { inputmode: "decimal" }) + "</div>" +
     fieldHtml("Validade (dias)", "pkValidity", d.validityDays, { type: "number" }) +
-    '<button type="button" class="btn big" data-action="submitPkgDef" data-id="' + (d.id || "") + '">Salvar pacote</button>' +
-    (d.id ? '<button type="button" class="btn danger mt" data-action="deletePkgDef" data-id="' + d.id + '">Excluir tipo</button>' : "");
+    '<button type="button" class="btn big" data-action="submitPkgDef" data-id="' + esc(d.id || "") + '">Salvar pacote</button>' +
+    (d.id ? '<button type="button" class="btn danger mt" data-action="deletePkgDef" data-id="' + esc(d.id) + '">Excluir tipo</button>' : "");
   openSheet(d.id ? "Editar pacote" : "Novo tipo de pacote", html);
 }
 function openSellPkgForm() {
@@ -1533,14 +1684,14 @@ function openSellPkgForm() {
   var html =
     '<label class="f"><span>Pacote</span><select class="inp" id="spDef">' +
     S.packageDefs.map(function (d) {
-      return '<option value="' + d.id + '">' + esc(d.name) + " · " + d.washes + " lavagens · " + money(d.priceCents) + "</option>";
+      return '<option value="' + esc(d.id) + '">' + esc(d.name) + " · " + esc(d.washes) + " lavagens · " + money(d.priceCents) + "</option>";
     }).join("") + "</select></label>" +
     fieldHtml("Nome do cliente", "spName", "") +
     '<div class="grid2">' + fieldHtml("WhatsApp", "spPhone", "", { type: "tel" }) +
     fieldHtml("Placa", "spPlate", "", { autocapitalize: "characters" }) + "</div>" +
     '<label class="f"><span>Recebeu como?</span><select class="inp" id="spMethod">' +
     METHODS.filter(function (m) { return ["pix", "dinheiro", "cartao"].indexOf(m.id) >= 0; })
-      .map(function (m) { return '<option value="' + m.id + '">' + m.label + "</option>"; }).join("") + "</select></label>" +
+      .map(function (m) { return '<option value="' + esc(m.id) + '">' + m.label + "</option>"; }).join("") + "</select></label>" +
     '<button type="button" class="btn big" data-action="submitSellPkg">Vender pacote</button>';
   openSheet("Vender pacote", html);
 }
@@ -1555,7 +1706,7 @@ function openTxForm(kind) {
     fieldHtml("Descrição", "txDesc", "", { ph: kind === "entrada" ? "Ex.: lavagem avulsa" : "Ex.: shampoo 5L" }) +
     '<label class="f"><span>Forma</span><select class="inp" id="txMethod">' +
     METHODS.filter(function (m) { return m.id !== "pacote"; })
-      .map(function (m) { return '<option value="' + m.id + '">' + m.label + "</option>"; }).join("") + "</select></label>" +
+      .map(function (m) { return '<option value="' + esc(m.id) + '">' + m.label + "</option>"; }).join("") + "</select></label>" +
     fieldHtml("Data", "txDate", todayStr(), { type: "date" }) +
     '<button type="button" class="btn big" data-action="submitTx" data-kind="' + kind + '">' +
     (kind === "entrada" ? "Lançar entrada" : "Lançar despesa") + "</button>";
@@ -1588,7 +1739,7 @@ function importBackup(file) {
       var state = parsed.state || parsed;
       if (!state || !state.settings || !Array.isArray(state.jobs)) throw new Error("formato");
       askConfirm("Restaurar este backup? Os dados atuais deste aparelho serão substituídos.", "Restaurar", function () {
-        S = state; save(); ui.tab = "hoje"; render();
+        S = normalizeState(state); save(); ui.tab = "hoje"; render();
         toast("Backup restaurado ✓");
       });
     } catch (e) { toast("Arquivo inválido — escolha um backup do Bigode Garage."); }
@@ -1665,7 +1816,7 @@ askConfirm("Excluir este atendimento?", "Excluir", function () {    S.jobs = S.j
     if (!job || !pkg || pkg.remaining <= 0) return;
     pkg.remaining -= 1;
     registerPayment(job, Math.max(payAmountCents(), jobBalance(job)), "pacote");
-    toast("Pacote usado · restam " + pkg.remaining + " lavagens");
+    toast("Pacote usado · restam " + esc(pkg.remaining) + " lavagens");
   },
   gotoPayments: function () {
     closeSheet(); ui.tab = "mais"; ui.maisTab = "ajustes"; render();
@@ -1840,7 +1991,7 @@ askConfirm("Excluir este produto?", "Excluir", function () {    S.products = S.p
     } else {
       p.qty = Math.max(0, Math.round((p.qty - qty) * 100) / 100);
     }
-    save(); closeSheet(); render(); toast("Estoque atualizado: " + p.qty + " " + p.unit);
+    save(); closeSheet(); render(); toast("Estoque atualizado: " + esc(p.qty) + " " + p.unit);
   },
   newPkgDef: function () { openPkgDefForm(); },
   editPkgDef: function (el) {
@@ -1864,7 +2015,7 @@ askConfirm("Excluir este tipo de pacote? Pacotes já vendidos continuam valendo.
   sellPkg: function () { openSellPkgForm(); },
   submitSellPkg: function () {
     var def = findById(S.packageDefs, val("spDef")); if (!def) return;
-    var customer = upsertCustomer({ name: val("spName"), phone: val("spPhone"), plate: val("spPlate"), model: "", color: "", size: "hatch" });
+    var customer = upsertCustomer({ name: val("spName"), phone: val("spPhone"), plate: val("spPlate"), model: "", color: "", size: "" });
     S.customerPackages.push({
       id: uid(), customerId: customer ? customer.id : null,
       customerName: val("spName"), phone: val("spPhone"), plate: normPlate(val("spPlate")),
@@ -1894,8 +2045,12 @@ askConfirm("Excluir este tipo de pacote? Pacotes já vendidos continuam valendo.
   savePayments: function () {
     var s = S.settings;
     s.pixKey = val("setPixKey"); s.pixName = val("setPixName"); s.pixCity = val("setPixCity");
-    s.cardLink = val("setCardLink"); s.cardProvider = val("setCardProvider");
-    save(); render(); toast("Pagamentos salvos ✓ Pix e cartão prontos para gerar.");
+    var rawCardLink = val("setCardLink");
+    s.cardLink = safeHttpsUrl(rawCardLink); s.cardProvider = val("setCardProvider");
+    save(); render();
+    toast(rawCardLink && !s.cardLink
+      ? "Link de cartão inválido — cole um link https válido da sua conta/maquininha."
+      : "Pagamentos salvos ✓ Pix e cartão prontos para gerar.");
   },
   exportBackup: function () { exportBackup(); },
   exportAllCsv: function () {
